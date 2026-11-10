@@ -13,19 +13,21 @@ import {
 import { createElement, useEffect, useMemo, useRef, useState } from "react"
 
 import {
-  CodingAgentSession,
+  openCodingAgent,
+  SessionClosed,
+  type CodingAgentSession,
   type ExecutionMode,
   formatDuration,
   formatModelLabel,
   type AgentEvent,
   type ModelChoice,
+  type ModelSelection,
 } from "../agent.js"
 import {
   getSlashCommand,
   getSlashCommandItems,
   type SlashCommandName,
 } from "../commands.js"
-import type { ModelSelection } from "@cursor/sdk"
 
 extend({ "tui-input": InputRenderable })
 
@@ -76,8 +78,8 @@ type ViewMode = "command" | "input" | "model"
 export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
   const renderer = useRenderer()
   const { width: columns, height: rows } = useTerminalDimensions()
-  const sessionRef = useRef<CodingAgentSession | null>(null)
   const nextIdRef = useRef(0)
+  const [session, setSession] = useState<CodingAgentSession | null>(null)
   const [busy, setBusy] = useState(false)
   const [cancelRequested, setCancelRequested] = useState(false)
   const [executionMode, setExecutionModeState] = useState<ExecutionMode>("local")
@@ -94,20 +96,42 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
   const [scrollOffset, setScrollOffset] = useState(0)
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([])
 
-  if (!sessionRef.current) {
-    sessionRef.current = new CodingAgentSession({
+  useEffect(() => {
+    const boot = openCodingAgent({
       apiKey,
       cwd,
       force,
       model: initialModel,
     })
-  }
+    let mounted = true
 
-  useEffect(() => {
-    const session = sessionRef.current
+    void boot.session.then(
+      (ready) => {
+        if (mounted) {
+          setSession(ready)
+        }
+      },
+      (error: unknown) => {
+        if (!mounted || error instanceof SessionClosed) {
+          return
+        }
+        nextIdRef.current += 1
+        const id = String(nextIdRef.current)
+        setTranscript((items) => [
+          ...items,
+          {
+            id,
+            kind: "error",
+            label: "agent",
+            text: getErrorMessage(error),
+          },
+        ])
+      },
+    )
 
     return () => {
-      void session?.dispose()
+      mounted = false
+      void boot.dispose()
     }
   }, [])
 
@@ -190,7 +214,7 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
         id: "status-mode",
         kind: "meta" as const,
         label: "mode",
-        text: `${executionMode} - ${sessionRef.current?.executionTarget ?? cwd}`,
+        text: `${session?.executionMode ?? "local"} - ${session?.executionTarget ?? cwd}`,
       },
       {
         id: "status-model",
@@ -198,9 +222,19 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
         label: "model",
         text: formatModelLabel(model),
       },
+      ...(session
+        ? []
+        : [
+            {
+              id: "status-starting",
+              kind: "meta" as const,
+              label: "agent",
+              text: "Starting agent...",
+            },
+          ]),
       ...transcript,
     ],
-    [cwd, executionMode, model, transcript]
+    [cwd, executionMode, model, session, transcript]
   )
   const transcriptLines = useMemo(
     () => buildTranscriptLines(scrollableEntries, columns),
@@ -239,6 +273,12 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
 
   const submitInput = (value: string) => {
     const prompt = value.trim()
+
+    if (!session && prompt && !prompt.startsWith("/")) {
+      addEntry("meta", "agent", "Agent is still starting.")
+      return
+    }
+
     setInput("")
 
     if (!prompt || busy) {
@@ -286,7 +326,6 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
   }
 
   const openModelPicker = async () => {
-    const session = sessionRef.current
     if (!session) {
       return
     }
@@ -320,7 +359,7 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
   const selectModel = (item: ModelSelectItem) => {
     const selection =
       findPreferredSelection(item.value, modelItems, modelPreference) ?? item.value
-    sessionRef.current?.setModel(selection)
+    session?.setModel(selection)
     setModel(selection)
     setMode("input")
   }
@@ -331,7 +370,7 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
       const selection = findPreferredSelection(model, modelItems, next)
 
       if (selection) {
-        sessionRef.current?.setModel(selection)
+        session?.setModel(selection)
         setModel(selection)
       }
 
@@ -358,7 +397,6 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
   }
 
   const resetAgent = async () => {
-    const session = sessionRef.current
     if (!session || busy) {
       return
     }
@@ -377,7 +415,6 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
   }
 
   const switchExecutionMode = async (nextMode: ExecutionMode) => {
-    const session = sessionRef.current
     if (!session || busy) {
       return
     }
@@ -391,11 +428,11 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
 
     try {
       await session.setExecutionMode(nextMode)
-      setExecutionModeState(nextMode)
+      setExecutionModeState(session.executionMode)
       addEntry(
         "status",
         "mode",
-        `Switched to ${nextMode} execution. Target: ${session.executionTarget}.`
+        `Switched to ${session.executionMode} execution. Target: ${session.executionTarget}.`
       )
     } catch (error) {
       addEntry("error", "mode", getErrorMessage(error))
@@ -405,7 +442,6 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
   }
 
   const sendPrompt = async (prompt: string) => {
-    const session = sessionRef.current
     if (!session) {
       return
     }
@@ -435,7 +471,6 @@ export function App({ apiKey, cwd, force, initialModel }: TuiAppProps) {
   }
 
   const cancelActiveRun = async () => {
-    const session = sessionRef.current
     if (!session || cancelRequested) {
       return
     }
@@ -902,8 +937,8 @@ function applyAgentEvent(
       const details = [
         event.status !== "finished" ? `status=${event.status}` : undefined,
         event.durationMs ? `duration=${formatDuration(event.durationMs)}` : undefined,
-        event.usage?.inputTokens ? `input=${event.usage.inputTokens}` : undefined,
-        event.usage?.outputTokens ? `output=${event.usage.outputTokens}` : undefined,
+        event.usage ? `input=${event.usage.inputTokens}` : undefined,
+        event.usage ? `output=${event.usage.outputTokens}` : undefined,
       ].filter(Boolean)
 
       return details.length > 0

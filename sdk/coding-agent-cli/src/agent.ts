@@ -2,12 +2,17 @@ import { execFileSync } from "node:child_process"
 import {
   Agent,
   Cursor,
-  type ModelSelection,
   type Run,
   type SDKAgent,
   type SDKMessage,
   type SDKModel,
+  type TokenUsage as SdkTokenUsage,
 } from "@cursor/sdk"
+
+export type ModelSelection = {
+  id: string
+  params?: Array<{ id: string; value: string }>
+}
 
 export type AgentEvent =
   | { type: "assistant_delta"; text: string }
@@ -17,11 +22,30 @@ export type AgentEvent =
       callId?: string
       name: string
       params?: string
-      status: string
+      status: "requested" | "running" | "completed" | "error"
     }
-  | { type: "status"; status: string; message?: string }
+  | {
+      type: "status"
+      status: "CREATING" | "RUNNING" | "FINISHED" | "ERROR" | "CANCELLED" | "EXPIRED"
+      message?: string
+    }
   | { type: "task"; status?: string; text?: string }
-  | { type: "result"; status: string; durationMs?: number; usage?: TokenUsage }
+  | {
+      type: "result"
+      status: "finished" | "error" | "cancelled"
+      durationMs?: number
+      usage?: TurnUsage
+    }
+
+/** Parsed at the SDK boundary from RunResult.usage. Absent when the run reported none. */
+export type TurnUsage = {
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  totalTokens: number
+  reasoningTokens?: number
+}
 
 export type ModelChoice = {
   label: string
@@ -29,19 +53,20 @@ export type ModelChoice = {
   description?: string
 }
 
-export type TokenUsage = {
-  inputTokens?: number
-  outputTokens?: number
-}
-
 export type ExecutionMode = "cloud" | "local"
 
-type CloudRepository = {
-  url: string
-  startingRef?: string
+export type CancelRunResult =
+  | { cancelled: true }
+  | { cancelled: false; reason: string }
+
+export class SessionClosed extends Error {
+  constructor() {
+    super("Session closed.")
+    this.name = "SessionClosed"
+  }
 }
 
-type CodingAgentSessionOptions = {
+export type CodingAgentOptions = {
   apiKey: string
   cwd: string
   model: ModelSelection
@@ -49,14 +74,39 @@ type CodingAgentSessionOptions = {
   executionMode?: ExecutionMode
 }
 
-type SendPromptOptions = {
-  prompt: string
-  onEvent: (event: AgentEvent) => void
+export type SessionBoot = {
+  readonly session: Promise<CodingAgentSession>
+  dispose(): Promise<void>
 }
 
-export type CancelRunResult =
-  | { cancelled: true }
-  | { cancelled: false; reason: string }
+type CloudRepository = {
+  url: string
+  startingRef?: string
+}
+
+type Binding =
+  | { mode: "local"; agent: SDKAgent; model: ModelSelection }
+  | {
+      mode: "cloud"
+      agent: SDKAgent
+      model: ModelSelection
+      repository: CloudRepository
+    }
+
+type Readiness =
+  | { tag: "booting" }
+  | { tag: "live"; binding: Binding; run: Run | null }
+  | {
+      tag: "closed"
+      done: Promise<void>
+      releaseBoot: (() => void) | null
+    }
+
+type ReadyDeferred = {
+  promise: Promise<CodingAgentSession>
+  resolve: (session: CodingAgentSession) => void
+  reject: (error: unknown) => void
+}
 
 const AGENT_INSTRUCTIONS = [
   "You are a lightweight coding agent running from a terminal.",
@@ -66,87 +116,328 @@ const AGENT_INSTRUCTIONS = [
   "Keep progress updates concise and summarize the result clearly.",
 ].join("\n")
 
-export class CodingAgentSession {
-  private agent: SDKAgent
-  private agentKey: string
-  private cloudRepository: CloudRepository | null = null
-  private currentRun: Run | null = null
+const RUN_IN_PROGRESS = "Wait for the current run to finish."
+const MODE_SWITCH_IN_PROGRESS =
+  "Wait for the current run to finish before switching execution mode."
+
+class Lifetime {
+  private readiness: Readiness = { tag: "booting" }
+  private desiredModel: ModelSelection
   private readonly apiKey: string
   private readonly cwd: string
   private readonly force: boolean
-  private mode: ExecutionMode
-  private modelSelection: ModelSelection
+  private tail: Promise<void> = Promise.resolve()
+  private readonly ready: ReadyDeferred
 
-  constructor(options: CodingAgentSessionOptions) {
+  constructor(options: CodingAgentOptions) {
     this.apiKey = options.apiKey
     this.cwd = options.cwd
     this.force = options.force
-    this.mode = options.executionMode ?? "local"
-    this.modelSelection = options.model
-    this.agent = this.createAgent()
-    this.agentKey = this.currentAgentKey()
+    this.desiredModel = options.model
+    this.ready = deferReady()
+    const mode = options.executionMode ?? "local"
+    void this.enqueue(() => this.boot(mode))
   }
 
-  get model() {
-    return this.modelSelection
+  get session(): Promise<CodingAgentSession> {
+    return this.ready.promise
   }
 
-  get executionMode() {
-    return this.mode
+  dispose(): Promise<void> {
+    const current = this.readiness
+    if (current.tag === "closed") {
+      return current.done
+    }
+
+    if (current.tag === "booting") {
+      const closed = deferredVoid()
+      this.readiness = {
+        tag: "closed",
+        done: closed.promise,
+        releaseBoot: closed.resolve,
+      }
+      this.ready.reject(new SessionClosed())
+      return closed.promise
+    }
+
+    const agent = current.binding.agent
+    const closed = deferredVoid()
+    this.readiness = { tag: "closed", done: closed.promise, releaseBoot: null }
+    void this.enqueue(async () => {
+      await agent[Symbol.asyncDispose]()
+    }).then(closed.resolve, closed.resolve)
+    return closed.promise
   }
 
-  get executionTarget() {
-    return this.mode === "local"
-      ? this.cwd
-      : formatCloudRepository(this.cloudRepository ?? detectCloudRepository(this.cwd))
+  get model(): ModelSelection {
+    return this.desiredModel
   }
 
-  setModel(model: ModelSelection) {
-    this.modelSelection = model
+  setModel(model: ModelSelection): void {
+    this.desiredModel = model
+  }
+
+  accountApiKey(): string {
+    return this.apiKey
+  }
+
+  executionTarget(): string {
+    const binding = this.requireLive().binding
+    return binding.mode === "local" ? this.cwd : formatCloudRepository(binding.repository)
+  }
+
+  requireLive(): Extract<Readiness, { tag: "live" }> {
+    if (this.readiness.tag !== "live") {
+      throw new SessionClosed()
+    }
+    return this.readiness
+  }
+
+  /**
+   * op must not call enqueue again. The tail waits on op, so a nested enqueue
+   * waits on the tail and never starts.
+   */
+  enqueue<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(op, op)
+    this.tail = run.then(
+      () => {},
+      () => {},
+    )
+    return run
+  }
+
+  async retargetIfStale(): Promise<void> {
+    const live = this.requireLive()
+    const desiredKey = targetKey(live.binding.mode, this.desiredModel)
+    if (desiredKey === targetKey(live.binding.mode, live.binding.model)) {
+      return
+    }
+    await this.commitBinding(live.binding.mode, this.desiredModel, false)
+  }
+
+  async commitBinding(
+    mode: ExecutionMode,
+    model: ModelSelection,
+    forceNew: boolean,
+  ): Promise<void> {
+    const before = this.readiness
+    if (before.tag === "closed") {
+      throw new SessionClosed()
+    }
+
+    const previous = before.tag === "live" ? before.binding : null
+    if (
+      previous &&
+      !forceNew &&
+      targetKey(previous.mode, previous.model) === targetKey(mode, model)
+    ) {
+      return
+    }
+
+    const binding = await this.instantiate(mode, model)
+    const after = this.readiness
+    const stillWaiting =
+      (previous === null && after.tag === "booting") ||
+      (previous !== null && after.tag === "live" && after.binding === previous)
+
+    if (!stillWaiting) {
+      await binding.agent[Symbol.asyncDispose]()
+      throw new SessionClosed()
+    }
+
+    this.readiness = {
+      tag: "live",
+      binding,
+      run: after.tag === "live" ? after.run : null,
+    }
+
+    if (previous) {
+      await previous.agent[Symbol.asyncDispose]()
+    }
+  }
+
+  private async instantiate(mode: ExecutionMode, model: ModelSelection): Promise<Binding> {
+    const options = {
+      apiKey: this.apiKey,
+      name: "Lightweight coding agent",
+      model,
+    }
+
+    if (mode === "local") {
+      const agent = await Agent.create({
+        ...options,
+        local: { cwd: this.cwd },
+      })
+      return { mode: "local", agent, model }
+    }
+
+    const repository = detectCloudRepository(this.cwd)
+    const agent = await Agent.create({
+      ...options,
+      cloud: { repos: [repository] },
+    })
+    return { mode: "cloud", agent, model, repository }
+  }
+
+  attachRun(run: Run): void {
+    const live = this.requireLive()
+    if (live.run) {
+      throw new Error(RUN_IN_PROGRESS)
+    }
+    this.readiness = { tag: "live", binding: live.binding, run }
+  }
+
+  clearRun(run: Run): void {
+    const current = this.readiness
+    if (current.tag === "live" && current.run === run) {
+      this.readiness = { tag: "live", binding: current.binding, run: null }
+    }
+  }
+
+  sendOptions(): { model?: ModelSelection; local?: { force: true } } {
+    return sendOptionsFor(this.requireLive().binding, this.desiredModel, this.force)
+  }
+
+  private async boot(mode: ExecutionMode): Promise<void> {
+    try {
+      await this.commitBinding(mode, this.desiredModel, true)
+      if (this.readiness.tag === "live") {
+        this.ready.resolve(createLiveSession(this))
+        return
+      }
+      if (this.readiness.tag === "closed") {
+        this.readiness.releaseBoot?.()
+      }
+    } catch (error) {
+      if (this.readiness.tag === "booting") {
+        this.readiness = {
+          tag: "closed",
+          done: Promise.resolve(),
+          releaseBoot: null,
+        }
+        this.ready.reject(error)
+        return
+      }
+      if (this.readiness.tag === "closed") {
+        this.readiness.releaseBoot?.()
+      }
+    }
+  }
+}
+
+export function openCodingAgent(options: CodingAgentOptions): SessionBoot {
+  const lifetime = new Lifetime(options)
+  return {
+    session: lifetime.session,
+    dispose: () => lifetime.dispose(),
+  }
+}
+
+export interface CodingAgentSession {
+  readonly model: ModelSelection
+  readonly executionMode: ExecutionMode
+  readonly executionTarget: string
+  setModel(model: ModelSelection): void
+  listModels(): Promise<ModelChoice[]>
+  reset(): Promise<void>
+  setExecutionMode(mode: ExecutionMode): Promise<void>
+  sendPrompt(input: {
+    prompt: string
+    onEvent: (event: AgentEvent) => void
+  }): Promise<void>
+  cancelCurrentRun(): Promise<CancelRunResult>
+}
+
+class LiveSession implements CodingAgentSession {
+  constructor(private readonly lifetime: Lifetime) {}
+
+  get model(): ModelSelection {
+    return this.lifetime.model
+  }
+
+  get executionMode(): ExecutionMode {
+    return this.lifetime.requireLive().binding.mode
+  }
+
+  get executionTarget(): string {
+    return this.lifetime.executionTarget()
+  }
+
+  setModel(model: ModelSelection): void {
+    this.lifetime.setModel(model)
   }
 
   async listModels(): Promise<ModelChoice[]> {
-    const models = await Cursor.models.list({ apiKey: this.apiKey })
+    const models = await Cursor.models.list({ apiKey: this.lifetime.accountApiKey() })
     const choices = disambiguateGlobalDuplicateLabels(
-      dedupeModelChoices(models.flatMap(modelToChoices))
+      dedupeModelChoices(models.flatMap(modelToChoices)),
     )
 
     return choices.length > 0
       ? choices
-      : [{ label: this.modelSelection.id, value: this.modelSelection }]
+      : [{ label: this.lifetime.model.id, value: this.lifetime.model }]
   }
 
-  async reset() {
-    await this.replaceAgent()
+  async reset(): Promise<void> {
+    await this.lifetime.enqueue(async () => {
+      const live = this.lifetime.requireLive()
+      if (live.run) {
+        throw new Error(RUN_IN_PROGRESS)
+      }
+      await this.lifetime.commitBinding(live.binding.mode, this.lifetime.model, true)
+    })
   }
 
-  async setExecutionMode(mode: ExecutionMode) {
-    if (this.currentRun) {
-      throw new Error("Wait for the current run to finish before switching execution mode.")
-    }
+  async setExecutionMode(mode: ExecutionMode): Promise<void> {
+    await this.lifetime.enqueue(async () => {
+      const live = this.lifetime.requireLive()
+      if (live.run) {
+        throw new Error(MODE_SWITCH_IN_PROGRESS)
+      }
+      await this.lifetime.commitBinding(mode, this.lifetime.model, false)
+    })
+  }
 
-    if (this.mode === mode) {
-      return
-    }
-
-    const previousMode = this.mode
-    this.mode = mode
+  async sendPrompt(input: {
+    prompt: string
+    onEvent: (event: AgentEvent) => void
+  }): Promise<void> {
+    const run = await this.lifetime.enqueue(async () => {
+      const live = this.lifetime.requireLive()
+      if (live.run) {
+        throw new Error(RUN_IN_PROGRESS)
+      }
+      await this.lifetime.retargetIfStale()
+      const current = this.lifetime.requireLive()
+      const started = await current.binding.agent.send(
+        buildPrompt(input.prompt),
+        this.lifetime.sendOptions(),
+      )
+      this.lifetime.attachRun(started)
+      return started
+    })
 
     try {
-      await this.replaceAgent()
-    } catch (error) {
-      this.mode = previousMode
-      throw error
-    }
-  }
+      for await (const message of run.stream()) {
+        for (const event of projectMessage(message)) {
+          input.onEvent(event)
+        }
+      }
 
-  async dispose() {
-    await this.agent[Symbol.asyncDispose]()
+      const result = await run.wait()
+      input.onEvent({
+        type: "result",
+        status: result.status,
+        durationMs: result.durationMs,
+        usage: readTurnUsage(result.usage),
+      })
+    } finally {
+      this.lifetime.clearRun(run)
+    }
   }
 
   async cancelCurrentRun(): Promise<CancelRunResult> {
-    const run = this.currentRun
-
+    const run = this.lifetime.requireLive().run
     if (!run) {
       return { cancelled: false, reason: "No active run to cancel." }
     }
@@ -161,88 +452,120 @@ export class CodingAgentSession {
     await run.cancel()
     return { cancelled: true }
   }
+}
 
-  async sendPrompt({ prompt, onEvent }: SendPromptOptions) {
-    await this.ensureAgentFresh()
+function createLiveSession(lifetime: Lifetime): CodingAgentSession {
+  return new LiveSession(lifetime)
+}
 
-    const run = await this.agent.send(buildPrompt(prompt), {
-      ...(this.mode === "local" ? { model: this.modelSelection } : {}),
-      ...(this.mode === "local" && this.force ? { local: { force: true } } : {}),
-    })
+function targetKey(mode: ExecutionMode, model: ModelSelection): string {
+  return JSON.stringify({
+    mode,
+    model: mode === "cloud" ? modelSelectionKey(model) : undefined,
+  })
+}
 
-    this.currentRun = run
-
-    try {
-      for await (const event of run.stream()) {
-        emitSdkMessage(event, onEvent)
-      }
-
-      const result = await run.wait()
-      const usage = (result as { usage?: TokenUsage }).usage
-      onEvent({
-        type: "result",
-        status: result.status,
-        durationMs: result.durationMs,
-        usage,
-      })
-    } finally {
-      if (this.currentRun === run) {
-        this.currentRun = null
-      }
-    }
+function sendOptionsFor(
+  binding: Binding,
+  desired: ModelSelection,
+  force: boolean,
+): { model?: ModelSelection; local?: { force: true } } {
+  if (binding.mode === "cloud") {
+    return {}
   }
 
-  private createAgent() {
-    const options = {
-      apiKey: this.apiKey,
-      name: "Lightweight coding agent",
-      model: this.modelSelection,
-    }
-
-    if (this.mode === "cloud") {
-      const repository = detectCloudRepository(this.cwd)
-      this.cloudRepository = repository
-
-      return Agent.create({
-        ...options,
-        cloud: {
-          repos: [repository],
-        },
-      })
-    }
-
-    this.cloudRepository = null
-
-    return Agent.create({
-      ...options,
-      local: {
-        cwd: this.cwd,
-      },
-    })
-  }
-
-  private async ensureAgentFresh() {
-    if (this.agentKey !== this.currentAgentKey()) {
-      await this.replaceAgent()
-    }
-  }
-
-  private async replaceAgent() {
-    const previousAgent = this.agent
-    this.agent = this.createAgent()
-    this.agentKey = this.currentAgentKey()
-    await previousAgent[Symbol.asyncDispose]()
-  }
-
-  private currentAgentKey() {
-    const modelKey =
-      this.mode === "cloud" ? modelSelectionKey(this.modelSelection) : undefined
-    return JSON.stringify({ mode: this.mode, model: modelKey })
+  return {
+    model: desired,
+    ...(force ? { local: { force: true } } : {}),
   }
 }
 
-export function buildPrompt(prompt: string) {
+function projectMessage(message: SDKMessage): AgentEvent[] {
+  switch (message.type) {
+    case "assistant":
+      return message.message.content.map((block) => {
+        switch (block.type) {
+          case "text":
+            return { type: "assistant_delta", text: block.text }
+          case "tool_use":
+            return {
+              type: "tool",
+              callId: block.id,
+              name: block.name,
+              params: summarizeToolArgs(block.name, block.input),
+              status: "requested" as const,
+            }
+          default: {
+            const neverBlock: never = block
+            return neverBlock
+          }
+        }
+      })
+    case "thinking":
+      return [{ type: "thinking", text: message.text }]
+    case "tool_call":
+      return [
+        {
+          type: "tool",
+          callId: message.call_id,
+          name: message.name,
+          params: summarizeToolArgs(message.name, message.args),
+          status: message.status,
+        },
+      ]
+    case "status":
+      return [{ type: "status", status: message.status, message: message.message }]
+    case "task":
+      return [{ type: "task", status: message.status, text: message.text }]
+    case "system":
+    case "user":
+    case "request":
+    case "summary":
+    case "usage":
+      return []
+    default: {
+      const neverMessage: never = message
+      return neverMessage
+    }
+  }
+}
+
+function readTurnUsage(usage: SdkTokenUsage | undefined): TurnUsage | undefined {
+  if (!usage) {
+    return undefined
+  }
+
+  return {
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    cacheWriteTokens: usage.cacheWriteTokens,
+    totalTokens: usage.totalTokens,
+    reasoningTokens: usage.reasoningTokens,
+  }
+}
+
+function buildPrompt(prompt: string) {
+  // Cloud Agent.create rejects systemPrompt. The instructions travel in the user message.
   return [AGENT_INSTRUCTIONS, "", "User task:", prompt].join("\n")
+}
+
+function deferReady(): ReadyDeferred {
+  let resolve: (session: CodingAgentSession) => void = () => {}
+  let reject: (error: unknown) => void = () => {}
+  const promise = new Promise<CodingAgentSession>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function deferredVoid(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => {}
+  const promise = new Promise<void>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
 }
 
 export function formatModelLabel(model: ModelSelection) {
@@ -294,7 +617,7 @@ function buildVariantLabel(model: SDKModel, variantDisplayName: string) {
 
 function disambiguateDuplicateLabels(
   choices: ModelChoice[],
-  model: SDKModel
+  model: SDKModel,
 ): ModelChoice[] {
   const labelCounts = choices.reduce((counts, choice) => {
     counts.set(choice.label, (counts.get(choice.label) ?? 0) + 1)
@@ -307,9 +630,7 @@ function disambiguateDuplicateLabels(
     }
 
     const paramsLabel = formatParamsLabel(choice.value.params ?? [], model)
-    return paramsLabel
-      ? { ...choice, label: `${choice.label} - ${paramsLabel}` }
-      : choice
+    return paramsLabel ? { ...choice, label: `${choice.label} - ${paramsLabel}` } : choice
   })
 }
 
@@ -343,9 +664,8 @@ function disambiguateGlobalDuplicateLabels(choices: ModelChoice[]) {
   const result: ModelChoice[] = []
 
   for (const choice of choices) {
-    const label = (labelCounts.get(choice.label) ?? 0) > 1
-      ? addSelectionDetail(choice)
-      : choice.label
+    const label =
+      (labelCounts.get(choice.label) ?? 0) > 1 ? addSelectionDetail(choice) : choice.label
     const readableKey = normalizeLabel(label)
 
     if (readableKeys.has(readableKey)) {
@@ -437,7 +757,7 @@ function formatCloudRepository(repository: CloudRepository) {
 
 function formatParamsLabel(
   params: NonNullable<ModelSelection["params"]>,
-  model: SDKModel
+  model: SDKModel,
 ) {
   return params
     .map((param) => {
@@ -470,46 +790,6 @@ function labelFromId(id: string) {
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(" ")
-}
-
-function emitSdkMessage(event: SDKMessage, emit: (event: AgentEvent) => void) {
-  switch (event.type) {
-    case "assistant":
-      for (const block of event.message.content) {
-        if (block.type === "text") {
-          emit({ type: "assistant_delta", text: block.text })
-        } else {
-          emit({
-            type: "tool",
-            callId: block.id,
-            name: block.name,
-            params: summarizeToolArgs(block.name, block.input),
-            status: "requested",
-          })
-        }
-      }
-      break
-    case "thinking":
-      emit({ type: "thinking", text: event.text })
-      break
-    case "tool_call":
-      emit({
-        type: "tool",
-        callId: event.call_id,
-        name: event.name,
-        params: summarizeToolArgs(event.name, event.args),
-        status: event.status,
-      })
-      break
-    case "status":
-      emit({ type: "status", status: event.status, message: event.message })
-      break
-    case "task":
-      emit({ type: "task", status: event.status, text: event.text })
-      break
-    default:
-      break
-  }
 }
 
 function summarizeToolArgs(toolName: string, args: unknown) {

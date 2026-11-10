@@ -4,11 +4,7 @@ import { CliRenderEvents, type CliRenderer, createCliRenderer } from "@opentui/c
 import { createRoot } from "@opentui/react"
 import React from "react"
 
-import {
-  CodingAgentSession,
-  formatDuration,
-  type AgentEvent,
-} from "./agent.js"
+import { formatDuration, openCodingAgent, type AgentEvent } from "./agent.js"
 import { App } from "./tui/App.js"
 
 type CliOptions = {
@@ -19,7 +15,7 @@ type CliOptions = {
   prompt: string
 }
 
-const DEFAULT_MODEL = process.env.CURSOR_MODEL ?? "composer-2"
+const DEFAULT_MODEL = process.env.CURSOR_MODEL ?? "composer-2.5"
 
 async function main() {
   const options = parseArgs(process.argv.slice(2))
@@ -155,7 +151,7 @@ async function runPlainPrompt(
   options: CliOptions,
   prompt: string
 ) {
-  const session = new CodingAgentSession({
+  const boot = openCodingAgent({
     apiKey,
     cwd: options.cwd,
     force: options.force,
@@ -172,6 +168,7 @@ async function runPlainPrompt(
   }
 
   try {
+    const session = await boot.session
     await session.sendPrompt({
       prompt,
       onEvent: (event) => {
@@ -182,7 +179,7 @@ async function runPlainPrompt(
       },
     })
   } finally {
-    await session.dispose()
+    await boot.dispose()
   }
 }
 
@@ -219,8 +216,8 @@ function renderPlainEvent(
       const details = [
         `status=${event.status}`,
         event.durationMs ? `duration=${formatDuration(event.durationMs)}` : undefined,
-        event.usage?.inputTokens ? `input=${event.usage.inputTokens}` : undefined,
-        event.usage?.outputTokens ? `output=${event.usage.outputTokens}` : undefined,
+        event.usage ? `input=${event.usage.inputTokens}` : undefined,
+        event.usage ? `output=${event.usage.outputTokens}` : undefined,
       ].filter(Boolean)
 
       annotate(`[done] ${details.join(" ")}`)
@@ -265,7 +262,7 @@ Usage:
 
 Options:
   -C, --cwd <path>       Workspace directory for the local agent. Defaults to cwd.
-  -m, --model <id>      Model id. Defaults to CURSOR_MODEL or composer-2.
+  -m, --model <id>      Model id. Defaults to CURSOR_MODEL or composer-2.5.
       --force           Expire a stuck active local run before starting.
   -h, --help            Show this help.
 
