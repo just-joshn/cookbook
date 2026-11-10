@@ -37,7 +37,6 @@ export type AgentEvent =
       usage?: TurnUsage
     }
 
-/** Parsed at the SDK boundary from RunResult.usage. Absent when the run reported none. */
 export type TurnUsage = {
   inputTokens: number
   outputTokens: number
@@ -193,17 +192,31 @@ class Lifetime {
     return this.readiness
   }
 
-  /**
-   * op must not call enqueue again. The tail waits on op, so a nested enqueue
-   * waits on the tail and never starts.
-   */
+  private activeOp = false
+
   enqueue<T>(op: () => Promise<T>): Promise<T> {
-    const run = this.tail.then(op, op)
+    if (this.activeOp) {
+      throw new Error("Lifetime operation already running")
+    }
+
+    const run = this.tail.then(
+      () => this.runExclusive(op),
+      () => this.runExclusive(op),
+    )
     this.tail = run.then(
       () => {},
       () => {},
     )
     return run
+  }
+
+  private async runExclusive<T>(op: () => Promise<T>): Promise<T> {
+    this.activeOp = true
+    try {
+      return await op()
+    } finally {
+      this.activeOp = false
+    }
   }
 
   async retargetIfStale(): Promise<void> {
