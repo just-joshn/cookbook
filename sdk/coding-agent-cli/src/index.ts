@@ -158,13 +158,34 @@ async function runPlainPrompt(
     model: { id: options.model },
   })
   let assistantEndedWithNewline = true
+  let thinkingOpen = false
 
   const annotate = (message: string) => {
     if (!assistantEndedWithNewline) {
       process.stderr.write("\n")
     }
+    if (thinkingOpen) {
+      process.stderr.write("\n")
+      thinkingOpen = false
+    }
     process.stderr.write(`${message}\n`)
     assistantEndedWithNewline = true
+  }
+
+  const writeThinking = (text: string) => {
+    if (!text) {
+      return
+    }
+    if (!thinkingOpen) {
+      if (!assistantEndedWithNewline) {
+        process.stderr.write("\n")
+      }
+      process.stderr.write("[thinking] ")
+      thinkingOpen = true
+      assistantEndedWithNewline = false
+    }
+    process.stderr.write(text)
+    assistantEndedWithNewline = text.endsWith("\n")
   }
 
   try {
@@ -172,7 +193,7 @@ async function runPlainPrompt(
     await session.sendPrompt({
       prompt,
       onEvent: (event) => {
-        renderPlainEvent(event, annotate, (text) => {
+        renderPlainEvent(event, annotate, writeThinking, (text) => {
           process.stdout.write(text)
           assistantEndedWithNewline = text.endsWith("\n")
         })
@@ -186,19 +207,16 @@ async function runPlainPrompt(
 function renderPlainEvent(
   event: AgentEvent,
   annotate: (message: string) => void,
+  writeThinking: (text: string) => void,
   writeAssistant: (text: string) => void
 ) {
   switch (event.type) {
     case "assistant_delta":
       writeAssistant(event.text)
       break
-    case "thinking": {
-      const text = compactText(event.text)
-      if (text) {
-        annotate(`[thinking] ${text}`)
-      }
+    case "thinking":
+      writeThinking(event.text)
       break
-    }
     case "tool":
       annotate(`[tool] ${event.status} ${event.name}`)
       break
@@ -215,7 +233,9 @@ function renderPlainEvent(
     case "result": {
       const details = [
         `status=${event.status}`,
-        event.durationMs ? `duration=${formatDuration(event.durationMs)}` : undefined,
+        event.durationMs !== undefined
+          ? `duration=${formatDuration(event.durationMs)}`
+          : undefined,
         event.usage ? `input=${event.usage.inputTokens}` : undefined,
         event.usage ? `output=${event.usage.outputTokens}` : undefined,
       ].filter(Boolean)

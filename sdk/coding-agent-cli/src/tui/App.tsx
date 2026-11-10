@@ -884,6 +884,27 @@ function appendAssistantDelta(
   ]
 }
 
+function appendThinkingDelta(
+  items: TranscriptEntry[],
+  assistantId: string,
+  text: string
+) {
+  if (!text) {
+    return items
+  }
+
+  const id = `thinking-${assistantId}`
+  const existingIndex = items.findIndex((item) => item.id === id)
+
+  if (existingIndex === -1) {
+    return [...items, { id, kind: "status" as const, label: "think", text }]
+  }
+
+  return items.map((item, index) =>
+    index === existingIndex ? { ...item, text: item.text + text } : item
+  )
+}
+
 function applyAgentEvent(
   items: TranscriptEntry[],
   event: AgentEvent,
@@ -892,12 +913,8 @@ function applyAgentEvent(
   switch (event.type) {
     case "assistant_delta":
       return appendAssistantDelta(items, assistantId, event.text)
-    case "thinking": {
-      const text = compactText(event.text)
-      return text
-        ? upsertEntry(items, `thinking-${assistantId}`, "status", "think", text)
-        : items
-    }
+    case "thinking":
+      return appendThinkingDelta(items, assistantId, event.text)
     case "tool": {
       const id = event.callId
         ? `tool-${event.callId}`
@@ -936,7 +953,9 @@ function applyAgentEvent(
     case "result": {
       const details = [
         event.status !== "finished" ? `status=${event.status}` : undefined,
-        event.durationMs ? `duration=${formatDuration(event.durationMs)}` : undefined,
+        event.durationMs !== undefined
+          ? `duration=${formatDuration(event.durationMs)}`
+          : undefined,
         event.usage ? `input=${event.usage.inputTokens}` : undefined,
         event.usage ? `output=${event.usage.outputTokens}` : undefined,
       ].filter(Boolean)
